@@ -3943,10 +3943,18 @@ acdb_init_fail:
         } else if (!strncmp(snd_card_name, "sdm660", strlen("sdm660")) ||
                !strncmp(snd_card_name, "sdm670", strlen("sdm670")) ||
                !strncmp(snd_card_name, "qcs605", strlen("qcs605"))) {
+            /* ASUS SDM660 boards route the external speaker over TERT MI2S.
+             * Keep INT4 when it exists, and use TERT only when the mixer
+             * exposes both controls needed to configure that backend. */
+            bool use_tert_mi2s_rx =
+                !strncmp(snd_card_name, "sdm660", strlen("sdm660")) &&
+                !mixer_get_ctl_by_name(adev->mixer, "INT4_MI2S_RX Format") &&
+                mixer_get_ctl_by_name(adev->mixer, "TERT_MI2S_RX Format") &&
+                mixer_get_ctl_by_name(adev->mixer, "TERT_MI2S_RX SampleRate");
             my_data->current_backend_cfg[DEFAULT_CODEC_BACKEND].bitwidth_mixer_ctl =
-                strdup("INT4_MI2S_RX Format");
+                strdup(use_tert_mi2s_rx ? "TERT_MI2S_RX Format" : "INT4_MI2S_RX Format");
             my_data->current_backend_cfg[DEFAULT_CODEC_BACKEND].samplerate_mixer_ctl =
-                strdup("INT4_MI2S_RX SampleRate");
+                strdup(use_tert_mi2s_rx ? "TERT_MI2S_RX SampleRate" : "INT4_MI2S_RX SampleRate");
             my_data->current_backend_cfg[DEFAULT_CODEC_TX_BACKEND].bitwidth_mixer_ctl =
                 strdup("INT3_MI2S_TX Format");
             my_data->current_backend_cfg[DEFAULT_CODEC_TX_BACKEND].samplerate_mixer_ctl =
@@ -3957,7 +3965,7 @@ acdb_init_fail:
                 strdup("INT0_MI2S_RX SampleRate");
             if (default_rx_backend)
                 free(default_rx_backend);
-            default_rx_backend = strdup("INT4_MI2S_RX");
+            default_rx_backend = strdup(use_tert_mi2s_rx ? "TERT_MI2S_RX" : "INT4_MI2S_RX");
         } else {
             my_data->current_backend_cfg[DEFAULT_CODEC_BACKEND].bitwidth_mixer_ctl =
                 strdup("MI2S_RX Format");
@@ -11319,8 +11327,9 @@ int platform_set_channel_map(void *platform, int ch_count, char *ch_map, int snd
     if (n != ch_count)
         ALOGV("%s chcnt %d != mixerctl elem size %d",__func__, ch_count, n);
 
-    if (n < ch_count) {
-        ALOGE("%s chcnt %d > mixerctl elem size %d",__func__, ch_count, n);
+    if (n < ch_count + be_id_count) {
+        ALOGE("%s channel payload %d > mixerctl elem size %d", __func__,
+              ch_count + be_id_count, n);
         return -EINVAL;
     }
 
