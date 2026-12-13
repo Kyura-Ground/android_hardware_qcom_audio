@@ -1661,6 +1661,11 @@ int audio_extn_utils_send_app_type_cfg(struct audio_device *adev,
         }
         break;
     case PCM_CAPTURE:
+        /* The TFA hostless route has no stream app type. Other speaker
+         * calibration routes share its usecase ID but still need one. */
+        if (audio_extn_tfa98xx_is_feedback(usecase))
+            return 0;
+
         ALOGD("%s: usecase->in_snd_device %s",
               __func__, platform_get_snd_device_name(usecase->in_snd_device));
         if (voice_is_in_call_rec_stream(usecase->stream.in)) {

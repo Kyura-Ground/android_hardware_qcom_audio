@@ -937,9 +937,13 @@ void audio_extn_perf_lock_release(int *handle);
 #ifndef TFA98XX_ENABLED
 
 #define audio_extn_tfa98xx_start_feedback(adev, snd_device)    (0)
-#define audio_extn_tfa98xx_stop_feedback(adev, snd_device)     (0)
+#define audio_extn_tfa98xx_stop_feedback(adev, snd_device)     ((void)0)
+#define audio_extn_tfa98xx_deinit(adev)                        ((void)0)
+#define audio_extn_tfa98xx_is_feedback(usecase)                (false)
 
 #else
+bool audio_extn_tfa98xx_is_feedback(const struct audio_usecase *usecase);
+void audio_extn_tfa98xx_deinit(struct audio_device *adev);
 int audio_extn_tfa98xx_start_feedback(struct audio_device *adev,
 		snd_device_t snd_device);
 void audio_extn_tfa98xx_stop_feedback(struct audio_device *adev,

@@ -1360,7 +1360,7 @@ int enable_audio_route(struct audio_device *adev,
         }
     }
     ALOGV("%s: exit", __func__);
-    return 0;
+    return ret;
 }
 
 int disable_audio_route(struct audio_device *adev,
@@ -1567,7 +1567,10 @@ int enable_snd_device(struct audio_device *adev,
         }
         audio_extn_dev_arbi_acquire(snd_device);
         audio_route_apply_and_update_path(adev->audio_route, device_name);
-        audio_extn_tfa98xx_start_feedback(adev, snd_device);
+        int feedback_status = audio_extn_tfa98xx_start_feedback(adev, snd_device);
+        if (feedback_status < 0)
+            ALOGE("%s: TFA feedback failed for %s: %d", __func__, device_name,
+                  feedback_status);
         amplifier_set_feedback(adev, snd_device, true);
 
         if (SND_DEVICE_OUT_HEADPHONES == snd_device &&
@@ -10467,8 +10470,9 @@ static int adev_close(hw_device_t *device)
     pthread_mutex_lock(&adev_init_lock);
 
     if ((--audio_device_ref_count) == 0) {
-         if (audio_extn_spkr_prot_is_enabled())
-             audio_extn_spkr_prot_deinit();
+        audio_extn_tfa98xx_deinit(adev);
+        if (audio_extn_spkr_prot_is_enabled())
+            audio_extn_spkr_prot_deinit();
         if (amplifier_close() != 0)
             ALOGE("Amplifier close failed");
         audio_extn_battery_properties_listener_deinit();

@@ -41,6 +41,7 @@
 #include "platform_api.h"
 #include <sys/stat.h>
 #include <stdlib.h>
+#include <string.h>
 #include <cutils/properties.h>
 #include "audio_extn.h"
 
@@ -58,7 +59,12 @@ static struct pcm_config pcm_config_tfa98xx_fb = {
     .avail_min = 0,
 };
 
-static struct pcm *pcm_rx;
+/* The primary HAL serializes speaker transitions under adev->lock. */
+static struct {
+    struct audio_usecase usecase;
+    struct pcm *pcm;
+    bool active[SND_DEVICE_OUT_END];
+} feedback;
 
 static bool can_enable_feedback_on_device(snd_device_t snd_device)
 {
@@ -78,110 +84,113 @@ static bool can_enable_feedback_on_device(snd_device_t snd_device)
 
     return ret;
 }
-int audio_extn_tfa98xx_start_feedback(struct audio_device *adev,
-                                                     snd_device_t snd_device)
+
+bool audio_extn_tfa98xx_is_feedback(const struct audio_usecase *usecase)
 {
-    struct audio_usecase *uc_info_rx = NULL;
-    int32_t pcm_dev_rx_id = -1, ret = 0;
+    return usecase == &feedback.usecase;
+}
+
+static void stop_feedback(struct audio_device *adev)
+{
+    struct audio_usecase *uc = &feedback.usecase;
+
+    if (feedback.pcm) {
+        pcm_close(feedback.pcm);
+        feedback.pcm = NULL;
+    }
+    list_remove(&uc->list);
+    disable_audio_route(adev, uc);
+    disable_snd_device(adev, uc->in_snd_device);
+}
+
+void audio_extn_tfa98xx_deinit(struct audio_device *adev)
+{
+    if (feedback.pcm) {
+        memset(feedback.active, 0, sizeof(feedback.active));
+        stop_feedback(adev);
+    }
+}
+
+int audio_extn_tfa98xx_start_feedback(struct audio_device *adev,
+                                     snd_device_t snd_device)
+{
+    struct audio_usecase *uc = &feedback.usecase;
+    int pcm_id, ret;
 
     if (!can_enable_feedback_on_device(snd_device))
         return 0;
+    if (!adev)
+        return -EINVAL;
 
-    ALOGV("%s: Entry", __func__);
+    /* Generic speaker protection owns the same calibration usecase. */
+    if (audio_extn_spkr_prot_is_enabled())
+        return 0;
 
-    if (!adev) {
-       ALOGE("%s: Invalid params", __func__);
-       return -EINVAL;
+    if (feedback.pcm) {
+        feedback.active[snd_device] = true;
+        return 0;
     }
 
-    if (!pcm_rx) {
+    if (get_usecase_from_list(adev, USECASE_AUDIO_SPKR_CALIB_TX))
+        return -EBUSY;
 
-        uc_info_rx = (struct audio_usecase *)calloc(1, sizeof(struct audio_usecase));
-        if (!uc_info_rx) {
-            return -ENOMEM;
-        }
+    pcm_id = platform_get_pcm_device_id(USECASE_AUDIO_SPKR_CALIB_TX, PCM_CAPTURE);
+    if (pcm_id < 0)
+        return -ENODEV;
 
-        uc_info_rx->id = USECASE_AUDIO_SPKR_CALIB_TX;
-        uc_info_rx->type = PCM_CAPTURE;
-        uc_info_rx->in_snd_device = SND_DEVICE_IN_CAPTURE_VI_FEEDBACK;
-        uc_info_rx->out_snd_device = SND_DEVICE_NONE;
-        list_init(&uc_info_rx->device_list);
+    *uc = (struct audio_usecase) {
+        .id = USECASE_AUDIO_SPKR_CALIB_TX,
+        .type = PCM_CAPTURE,
+        .in_snd_device = SND_DEVICE_IN_CAPTURE_VI_FEEDBACK,
+        .out_snd_device = SND_DEVICE_NONE,
+    };
+    list_init(&uc->device_list);
+    list_add_tail(&adev->usecase_list, &uc->list);
 
-        list_add_tail(&adev->usecase_list, &uc_info_rx->list);
+    ret = enable_snd_device(adev, uc->in_snd_device);
+    if (ret) {
+        list_remove(&uc->list);
+        return ret;
+    }
+    ret = enable_audio_route(adev, uc);
+    if (ret)
+        goto error;
 
-        enable_snd_device(adev, SND_DEVICE_IN_CAPTURE_VI_FEEDBACK);
-        enable_audio_route(adev, uc_info_rx);
-
-        pcm_dev_rx_id = platform_get_pcm_device_id(uc_info_rx->id, PCM_CAPTURE);
-        if (pcm_dev_rx_id < 0) {
-            ALOGE("%s: Invalid pcm device for usecase (%d)",
-                  __func__, uc_info_rx->id);
-            ret = -ENODEV;
-            goto exit;
-        }
-        pcm_rx = pcm_open(adev->snd_card,
-                          pcm_dev_rx_id,
-                          PCM_IN, &pcm_config_tfa98xx_fb);
-        if (pcm_rx && !pcm_is_ready(pcm_rx)) {
-            ALOGE("%s: %s", __func__, pcm_get_error(pcm_rx));
-            ret = -EIO;
-            goto exit;
-        }
-        if (pcm_start(pcm_rx) < 0) {
-            ALOGE("%s: pcm start for TX failed", __func__);
-            ret = -EINVAL;
-        }
+    feedback.pcm = pcm_open(adev->snd_card, pcm_id, PCM_IN, &pcm_config_tfa98xx_fb);
+    if (!feedback.pcm || !pcm_is_ready(feedback.pcm)) {
+        ALOGE("%s: cannot open PCM %d: %s", __func__, pcm_id,
+              feedback.pcm ? pcm_get_error(feedback.pcm) : "no handle");
+        ret = -EIO;
+        goto error;
+    }
+    ret = pcm_start(feedback.pcm);
+    if (ret < 0) {
+        ALOGE("%s: cannot start PCM %d: %s", __func__, pcm_id,
+              pcm_get_error(feedback.pcm));
+        goto error;
     }
 
-exit:
+    feedback.active[snd_device] = true;
+    return 0;
 
-     if (ret) {
-        if (pcm_rx)
-            pcm_close(pcm_rx);
-
-        pcm_rx = NULL;
-
-        disable_snd_device(adev, SND_DEVICE_IN_CAPTURE_VI_FEEDBACK);
-        if (uc_info_rx) {
-            list_remove(&uc_info_rx->list);
-            uc_info_rx->id = USECASE_AUDIO_SPKR_CALIB_TX;
-            uc_info_rx->type = PCM_CAPTURE;
-            uc_info_rx->in_snd_device = SND_DEVICE_IN_CAPTURE_VI_FEEDBACK;
-            uc_info_rx->out_snd_device = SND_DEVICE_NONE;
-
-            disable_audio_route(adev, uc_info_rx);
-            free(uc_info_rx);
-        }
-    }
-
-    ALOGV("%s: Exit", __func__);
+error:
+    stop_feedback(adev);
     return ret;
 }
 
 void audio_extn_tfa98xx_stop_feedback(struct audio_device *adev,
-                                                     snd_device_t snd_device)
+                                     snd_device_t snd_device)
 {
-    struct audio_usecase *uc_info_rx;
-
-    if (!can_enable_feedback_on_device(snd_device))
+    if (!adev || !can_enable_feedback_on_device(snd_device) ||
+        !feedback.active[snd_device])
         return;
 
-    ALOGV("%s: Entry", __func__);
-
-    uc_info_rx = get_usecase_from_list(adev, USECASE_AUDIO_SPKR_CALIB_TX);
-
-    if (pcm_rx)
-        pcm_close(pcm_rx);
-
-    pcm_rx = NULL;
-    disable_snd_device(adev, SND_DEVICE_IN_CAPTURE_VI_FEEDBACK);
-    if (uc_info_rx) {
-        list_remove(&uc_info_rx->list);
-        disable_audio_route(adev, uc_info_rx);
-        free(uc_info_rx);
+    feedback.active[snd_device] = false;
+    for (int i = 0; i < SND_DEVICE_OUT_END; i++) {
+        if (feedback.active[i])
+            return;
     }
-
-    ALOGV("%s: Exit", __func__);
+    stop_feedback(adev);
 }
 
 #endif /*TFA98XX_ENABLED*/
